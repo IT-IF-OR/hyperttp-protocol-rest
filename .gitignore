@@ -19,6 +19,9 @@ build/
 # TypeScript
 *.tsbuildinfo
 
+# Benchmark reports
+benchmarks/*.results.txt
+
 # Logs
 logs/
 *.log

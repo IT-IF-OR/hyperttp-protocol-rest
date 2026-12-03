@@ -8,6 +8,75 @@ function makeCtx(): RequestContext {
 }
 
 describe("review regressions", () => {
+  it("does not inspect an unbound streaming body's iterator", async () => {
+    const sender = new RestSender();
+    const ctx = makeCtx();
+    const iterator = vi.fn(() => {
+      throw new Error("must not acquire iterator");
+    });
+    const body = Object.defineProperty({}, Symbol.asyncIterator, { get: iterator });
+    const prepared = sender.prepare(
+      {
+        protocol: "rest",
+        input: { method: "GET", url: "/", stream: true },
+      },
+      ctx,
+    );
+    const raw = await sender.send(
+      prepared,
+      {
+        execute: async () => ({ status: 200, headers: {}, url: "/", body }),
+      },
+      ctx,
+    );
+    expect(raw.body).toBe(body);
+    expect(iterator).not.toHaveBeenCalled();
+    expect(sender.parse(raw, ctx).data).toBe(body);
+  });
+
+  it.each(["end", "cancel", "error"])("preserves an unbound Web stream on %s", async (ending) => {
+    const sender = new RestSender();
+    const ctx = makeCtx();
+    const cancel = vi.fn();
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        source = controller;
+      },
+      cancel,
+    });
+    const prepared = sender.prepare(
+      {
+        protocol: "rest",
+        input: { method: "GET", url: "/", stream: true },
+      },
+      ctx,
+    );
+    const raw = await sender.send(
+      prepared,
+      {
+        execute: async () => ({ status: 200, headers: {}, url: "/", body }),
+      },
+      ctx,
+    );
+    expect(raw.body).toBe(body);
+    expect(body.locked).toBe(false);
+    const reader = body.getReader();
+    if (ending === "end") {
+      source.enqueue(new Uint8Array([42]));
+      source.close();
+      expect((await reader.read()).value).toEqual(new Uint8Array([42]));
+      expect((await reader.read()).done).toBe(true);
+    } else if (ending === "cancel") {
+      await reader.cancel("stop");
+      expect(cancel).toHaveBeenCalledWith("stop");
+    } else {
+      const failure = new Error("body failed");
+      source.error(failure);
+      await expect(reader.read()).rejects.toBe(failure);
+    }
+    reader.releaseLock();
+  });
   it("normalizes only own header keys", () => {
     const headers = Object.assign(Object.create({ "x-inherited": "secret" }), { "X-Own": "yes" });
     const prepared = new RestSender().prepare(
@@ -241,6 +310,163 @@ describe("review regressions", () => {
       remove.mockRestore();
     },
   );
+
+  it.each([0, 1, 32, 1024])("preserves %i chunks through a signal-bound stream", async (count) => {
+    const sender = new RestSender();
+    const ctx = makeCtx();
+    const external = new AbortController();
+    const remove = vi.spyOn(external.signal, "removeEventListener");
+    let next = 0;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        await Promise.resolve();
+        if (next === count) controller.close();
+        else controller.enqueue(new Uint8Array([next++]));
+      },
+    });
+    const prepared = sender.prepare(
+      {
+        protocol: "rest",
+        input: { method: "GET", url: "/", stream: true, signal: external.signal },
+      },
+      ctx,
+    );
+    const raw = await sender.send(
+      prepared,
+      { execute: async () => ({ status: 200, headers: {}, body }) },
+      ctx,
+    );
+    const reader = (raw.body as ReadableStream<Uint8Array>).getReader();
+    try {
+      for (let i = 0; i < count; i++) {
+        await expect(reader.read()).resolves.toEqual({ done: false, value: new Uint8Array([i]) });
+      }
+      await expect(reader.read()).resolves.toMatchObject({ done: true });
+      expect(body.locked).toBe(false);
+      expect(remove).toHaveBeenCalledExactlyOnceWith("abort", expect.any(Function));
+    } finally {
+      reader.releaseLock();
+      remove.mockRestore();
+    }
+  });
+
+  it("bounds signal-bound prefetch while the consumer is idle", async () => {
+    const sender = new RestSender();
+    const ctx = makeCtx();
+    const external = new AbortController();
+    let produced = 0;
+    const cancel = vi.fn();
+    const body = new ReadableStream({
+      pull(controller) {
+        controller.enqueue(produced++);
+      },
+      cancel,
+    });
+    const prepared = sender.prepare(
+      {
+        protocol: "rest",
+        input: { method: "GET", url: "/", stream: true, signal: external.signal },
+      },
+      ctx,
+    );
+    const raw = await sender.send(
+      prepared,
+      { execute: async () => ({ status: 200, headers: {}, body }) },
+      ctx,
+    );
+    const reader = (raw.body as ReadableStream<number>).getReader();
+    try {
+      // One chunk in the wrapper and one in the source; no idle read-ahead beyond that.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(produced).toBe(2);
+      await expect(reader.read()).resolves.toEqual({ done: false, value: 0 });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(produced).toBe(3);
+      await reader.cancel("stop");
+      expect(cancel).toHaveBeenCalledExactlyOnceWith("stop");
+      expect(body.locked).toBe(false);
+    } finally {
+      reader.releaseLock();
+    }
+  });
+
+  it.each(["abort", "cancel"])("cleans a pending stream read on %s", async (ending) => {
+    const sender = new RestSender();
+    const ctx = makeCtx();
+    const external = new AbortController();
+    const remove = vi.spyOn(external.signal, "removeEventListener");
+    const cancel = vi.fn();
+    const pull = vi.fn();
+    const body = new ReadableStream({ pull, cancel }, { highWaterMark: 0 });
+    const prepared = sender.prepare(
+      {
+        protocol: "rest",
+        input: { method: "GET", url: "/", stream: true, signal: external.signal },
+      },
+      ctx,
+    );
+    const raw = await sender.send(
+      prepared,
+      { execute: async () => ({ status: 200, headers: {}, body }) },
+      ctx,
+    );
+    const reader = (raw.body as ReadableStream).getReader();
+    try {
+      const pending = reader.read();
+      await vi.waitFor(() => expect(pull).toHaveBeenCalledTimes(1));
+      if (ending === "abort") {
+        const reason = new Error("aborted pending read");
+        const rejected = expect(pending).rejects.toBe(reason);
+        external.abort(reason);
+        await rejected;
+        expect(cancel).toHaveBeenCalledExactlyOnceWith(reason);
+      } else {
+        await reader.cancel("stop");
+        await expect(pending).resolves.toMatchObject({ done: true });
+        expect(cancel).toHaveBeenCalledExactlyOnceWith("stop");
+      }
+      await vi.waitFor(() => expect(body.locked).toBe(false));
+      expect(pull).toHaveBeenCalledTimes(1);
+      expect(remove).toHaveBeenCalledExactlyOnceWith("abort", expect.any(Function));
+    } finally {
+      reader.releaseLock();
+      remove.mockRestore();
+    }
+  });
+
+  it("releases a signal-bound reader even when source cancellation rejects", async () => {
+    const sender = new RestSender();
+    const ctx = makeCtx();
+    const external = new AbortController();
+    const remove = vi.spyOn(external.signal, "removeEventListener");
+    const failure = new Error("cancel failed");
+    const body = new ReadableStream({
+      cancel() {
+        return Promise.reject(failure);
+      },
+    });
+    const prepared = sender.prepare(
+      {
+        protocol: "rest",
+        input: { method: "GET", url: "/", stream: true, signal: external.signal },
+      },
+      ctx,
+    );
+    const raw = await sender.send(
+      prepared,
+      { execute: async () => ({ status: 200, headers: {}, body }) },
+      ctx,
+    );
+    const reader = (raw.body as ReadableStream).getReader();
+    try {
+      await expect(reader.cancel("stop")).rejects.toBe(failure);
+      expect(body.locked).toBe(false);
+      expect(remove).toHaveBeenCalledExactlyOnceWith("abort", expect.any(Function));
+    } finally {
+      reader.releaseLock();
+      remove.mockRestore();
+    }
+  });
 
   it("keeps a streaming timeout active after response headers", async () => {
     vi.useFakeTimers();
@@ -642,5 +868,113 @@ describe("RestSender stream mode", () => {
     expect(universal.data).toBe(raw.body);
 
     expect(new TextDecoder().decode(universal.data as Uint8Array)).toBe("raw-bytes");
+  });
+
+  it("passes through Web streams without lifecycle binding when no signal exists", async () => {
+    const sender = new RestSender();
+    const ctx = makeCtx();
+
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("hello"));
+        controller.close();
+      },
+    });
+
+    const transport = {
+      execute: async () => ({
+        status: 200,
+        headers: {},
+        url: "/s",
+        body,
+      }),
+    };
+
+    const prepared = sender.prepare(
+      {
+        protocol: "rest",
+        input: { method: "GET", url: "/s", stream: true },
+      },
+      ctx,
+    );
+
+    const raw = await sender.send(prepared, transport, ctx);
+
+    expect(raw.body).toBe(body);
+  });
+
+  it.each(["text", "", undefined, null, false, 42])(
+    "preserves the response for a primitive body: %s",
+    async (body) => {
+      const sender = new RestSender();
+      const ctx = makeCtx();
+      const response = { status: 200, headers: {}, url: "/body", body };
+      const prepared = sender.prepare(
+        { protocol: "rest", input: { method: "GET", url: "/body" } },
+        ctx,
+      );
+
+      expect(await sender.send(prepared, { execute: async () => response }, ctx)).toBe(response);
+    },
+  );
+
+  it("wraps ArrayBuffer bodies without copying their bytes", async () => {
+    const sender = new RestSender();
+    const ctx = makeCtx();
+    const body = new Uint8Array([1, 2, 3]).buffer;
+    const response = { status: 200, headers: {}, url: "/binary", body };
+    const prepared = sender.prepare(
+      { protocol: "rest", input: { method: "GET", url: "/binary" } },
+      ctx,
+    );
+
+    const raw = await sender.send(prepared, { execute: async () => response }, ctx);
+
+    expect(raw).not.toBe(response);
+    expect(raw.body).toEqual(new Uint8Array([1, 2, 3]));
+    expect((raw.body as Uint8Array).buffer).toBe(body);
+  });
+
+  it.each([
+    new DataView(new Uint8Array([0, 1, 2, 3]).buffer, 1, 2),
+    new Uint16Array(new Uint8Array([0, 0, 1, 2, 0, 0]).buffer, 2, 1),
+  ])("copies only the bytes within a non-Uint8Array view", async (body) => {
+    const sender = new RestSender();
+    const ctx = makeCtx();
+    const response = { status: 200, headers: {}, url: "/binary", body };
+    const prepared = sender.prepare(
+      { protocol: "rest", input: { method: "GET", url: "/binary" } },
+      ctx,
+    );
+
+    const raw = await sender.send(prepared, { execute: async () => response }, ctx);
+
+    expect(raw.body).toEqual(new Uint8Array([1, 2]));
+    expect((raw.body as Uint8Array).buffer).not.toBe(body.buffer);
+    new Uint8Array(body.buffer).fill(0);
+    expect(raw.body).toEqual(new Uint8Array([1, 2]));
+  });
+
+  it("returns an existing Uint8Array response without replacing it", async () => {
+    const sender = new RestSender();
+    const ctx = makeCtx();
+    const bytes = new Uint8Array([1, 2, 3]);
+
+    const response = {
+      status: 200,
+      headers: {},
+      url: "/binary",
+      body: bytes,
+    };
+
+    const prepared = sender.prepare(
+      { protocol: "rest", input: { method: "GET", url: "/binary" } },
+      ctx,
+    );
+
+    const raw = await sender.send(prepared, { execute: async () => response }, ctx);
+
+    expect(raw).toBe(response);
+    expect(raw.body).toBe(bytes);
   });
 });

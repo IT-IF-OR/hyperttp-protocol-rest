@@ -6,6 +6,8 @@ import { RestSender } from "./sender.js";
 /**
  * @ru Единый REST-модуль протокола, объединяющий клиентский сендер и серверный ресивер.
  * @en Unified REST protocol module combining a client sender and a server receiver.
+ * @remarks The default receiver has no application handler. For server use, configure a
+ * RestReceiver with a handler rather than expecting this instance to serve requests.
  */
 export const RestProtocol: HyperProtocol<
   RestInput,

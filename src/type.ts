@@ -8,6 +8,12 @@ import type { ServerRequestContext, UniversalResponse } from "@hyperttp/types";
  */
 export type HttpMethod = "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS" | "QUERY";
 
+/**
+ * @ru Форматы входных заголовков. RestSender.prepare() приводит имена к нижнему регистру,
+ * а значения свойств записи — к строкам.
+ * @en Supported input header formats. RestSender.prepare() lowercases names
+ * and coerces record property values to strings.
+ */
 export type RestHeaders =
   | Headers
   | Record<string, string | number | boolean>
@@ -23,7 +29,7 @@ export type RestHeaders =
  *   input: { method: "POST", url: "https://api.example.test/items", body: { name: "item" } },
  * });
  *
- * @template TBody - Тип тела запроса до сериализации.
+ * @template TBody - The request body type before serialization.
  */
 export interface RestInput<TBody = unknown> {
   /** @ru HTTP-метод запроса. @en HTTP method for the request. */
@@ -36,9 +42,9 @@ export interface RestInput<TBody = unknown> {
   query?: Record<string, string | number | boolean | (string | number | boolean)[]>;
   /** @ru Тело запроса; plain object и массив сериализуются в JSON. @en Request body; plain objects and arrays are serialized as JSON. */
   body?: TBody;
-  /** @ru Таймаут в миллисекундах. @en Timeout in milliseconds. */
+  /** @ru Таймаут в миллисекундах; неположительное значение отключает его. При streaming действует до завершения или отмены потока. @en Timeout in milliseconds; nonpositive values disable it. For streaming responses it remains active until completion or cancellation. */
   timeout?: number;
-  /** @ru Не буферизовать тело ответа и вернуть поток транспорта. @en Do not buffer the response body and return the transport stream. */
+  /** @ru Не буферизовать ответ; при наличии сигнала поток оборачивается для отмены и очистки ресурсов. @en Do not buffer the response; when a signal is present, the stream is wrapped for cancellation and resource cleanup. */
   stream?: boolean;
   /** @ru Отключает автоматические redirect-ы транспорта. @en Disables automatic transport redirects. */
   followRedirects?: boolean;
@@ -61,10 +67,15 @@ export type RestRequestOptions = Omit<RestInput, "method" | "url">;
  * @en Parsed server-side REST request produced by the receiver from raw transport input.
  */
 export interface RestServerInput {
+  /** @ru Исходный HTTP-метод. @en Original HTTP method. */
   readonly method: HttpMethod | (string & {});
+  /** @ru Путь URL без query и фрагмента. @en URL pathname without query or fragment. */
   readonly path: string;
+  /** @ru Заголовки, предоставленные транспортом. @en Headers supplied by the transport. */
   readonly headers: Readonly<Record<string, string | string[]>>;
+  /** @ru Декодированные параметры; повторные ключи представлены массивами в исходном порядке. @en Decoded parameters; repeated keys become arrays in encounter order. */
   readonly query: Readonly<Record<string, string | string[]>>;
+  /** @ru Декодированное тело; бинарные данные и потоки не буферизуются. @en Decoded body; binary data and streams are not buffered. */
   readonly body?: unknown;
 }
 
@@ -73,8 +84,11 @@ export interface RestServerInput {
  * @en Server-side REST handler response, serialized by the receiver into the transport format.
  */
 export interface RestServerResponse {
+  /** @ru HTTP-статус; по умолчанию 200. @en HTTP status; defaults to 200. */
   readonly status?: number;
+  /** @ru Заголовки ответа; ресивер копирует запись перед сериализацией. @en Response headers; the receiver copies the record before serialization. */
   readonly headers?: Record<string, string>;
+  /** @ru Тело ответа: объекты сериализуются в JSON, потоки передаются без буферизации. @en Response body: objects are serialized as JSON, streams pass through without buffering. */
   readonly body?: unknown;
 }
 
@@ -104,51 +118,60 @@ export interface RestClientMethods {
     options?: RestRequestOptions,
     signal?: AbortSignal,
   ): Promise<UniversalResponse<T>>;
+  /** @ru Выполняет POST-запрос. @en Performs a POST request. */
   post<T = unknown>(
     url: string,
     body?: unknown,
     options?: Omit<RestRequestOptions, "body">,
     signal?: AbortSignal,
   ): Promise<UniversalResponse<T>>;
+  /** @ru Выполняет PUT-запрос. @en Performs a PUT request. */
   put<T = unknown>(
     url: string,
     body?: unknown,
     options?: Omit<RestRequestOptions, "body">,
     signal?: AbortSignal,
   ): Promise<UniversalResponse<T>>;
+  /** @ru Выполняет PATCH-запрос. @en Performs a PATCH request. */
   patch<T = unknown>(
     url: string,
     body?: unknown,
     options?: Omit<RestRequestOptions, "body">,
     signal?: AbortSignal,
   ): Promise<UniversalResponse<T>>;
+  /** @ru Выполняет DELETE-запрос. @en Performs a DELETE request. */
   delete<T = unknown>(
     url: string,
     options?: RestRequestOptions,
     signal?: AbortSignal,
   ): Promise<UniversalResponse<T>>;
+  /** @ru Выполняет HEAD-запрос. @en Performs a HEAD request. */
   head<T = unknown>(
     url: string,
     options?: RestRequestOptions,
     signal?: AbortSignal,
   ): Promise<UniversalResponse<T>>;
+  /** @ru Выполняет OPTIONS-запрос. @en Performs an OPTIONS request. */
   options<T = unknown>(
     url: string,
     options?: RestRequestOptions,
     signal?: AbortSignal,
   ): Promise<UniversalResponse<T>>;
+  /** @ru Выполняет QUERY-запрос с необязательным телом. @en Performs a QUERY request with an optional body. */
   query<T = unknown>(
     url: string,
     body?: unknown,
     options?: Omit<RestRequestOptions, "body">,
     signal?: AbortSignal,
   ): Promise<UniversalResponse<T>>;
+  /** @ru Выполняет запрос с явно указанным методом. @en Performs a request with an explicit method. */
   request<T = unknown>(
     method: HttpMethod | (string & {}),
     url: string,
     options?: RestRequestOptions,
     signal?: AbortSignal,
   ): Promise<UniversalResponse<T>>;
+  /** @ru Выполняет GET без буферизации ответа; T описывает возвращаемый поток. @en Performs a GET without buffering the response; T describes the returned stream. */
   stream<T = unknown>(
     url: string,
     options?: Omit<RestRequestOptions, "stream">,
