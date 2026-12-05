@@ -1,5 +1,5 @@
-import { Readable } from "node:stream";
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, expectTypeOf, vi } from "vitest";
+import type { RestInput, RestRequestOptions } from "../src/type.js";
 import { RestSender, RestReceiver } from "../src/index.js";
 import type { RequestContext } from "@hyperttp/types";
 
@@ -8,6 +8,132 @@ function makeCtx(): RequestContext {
 }
 
 describe("review regressions", () => {
+  it.each(["matching", "missing", "different", "timeout"])(
+    "only skips stream binding for a matching signal without owned cleanup: %s",
+    async (mode) => {
+      vi.useFakeTimers();
+      const sender = new RestSender();
+      const ctx = makeCtx();
+      const external = new AbortController();
+      const prepared = sender.prepare(
+        {
+          protocol: "rest",
+          signal: external.signal,
+          input: {
+            method: "GET",
+            url: "/",
+            stream: true,
+            timeout: mode === "timeout" ? 100 : undefined,
+          },
+        },
+        ctx,
+      );
+      const body = new ReadableStream();
+      try {
+        const raw = await sender.send(
+          prepared,
+          {
+            execute: async () => ({
+              status: 200,
+              headers: {},
+              body,
+              bodySignal:
+                mode === "missing"
+                  ? undefined
+                  : mode === "different"
+                    ? new AbortController().signal
+                    : prepared.signal,
+            }),
+          },
+          ctx,
+        );
+        expect(raw.body === body).toBe(mode === "matching");
+        await (raw.body as ReadableStream).cancel();
+        expect(body.locked).toBe(false);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["end", "error", "cancel", "abort"])(
+    "preserves transport-owned stream lifecycle on %s",
+    async (ending) => {
+      const external = new AbortController();
+      const signal = external.signal;
+      const cancel = vi.fn();
+      let source!: ReadableStreamDefaultController<Uint8Array>;
+      const onAbort = () => {
+        source.error(signal.reason);
+        signal.removeEventListener("abort", onAbort);
+        cancel(signal.reason);
+      };
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          source = controller;
+          signal.addEventListener("abort", onAbort);
+        },
+        cancel(reason) {
+          signal.removeEventListener("abort", onAbort);
+          cancel(reason);
+        },
+      });
+      const sender = new RestSender();
+      const ctx = makeCtx();
+      const prepared = sender.prepare(
+        { protocol: "rest", signal, input: { method: "GET", url: "/", stream: true } },
+        ctx,
+      );
+      const raw = await sender.send(
+        prepared,
+        { execute: async () => ({ status: 200, headers: {}, body, bodySignal: signal }) },
+        ctx,
+      );
+      expect(raw.body).toBe(body);
+      const reader = body.getReader();
+      try {
+        if (ending === "cancel") {
+          await reader.cancel("consumer stopped");
+          expect(cancel).toHaveBeenCalledExactlyOnceWith("consumer stopped");
+        } else {
+          const pending = reader.read();
+          if (ending === "end") {
+            source.close();
+            await expect(pending).resolves.toMatchObject({ done: true });
+          } else {
+            const reason = new Error("stream stopped");
+            const rejected = expect(pending).rejects.toBe(reason);
+            if (ending === "abort") external.abort(reason);
+            else source.error(reason);
+            await rejected;
+            await expect(reader.read()).rejects.toBe(reason);
+          }
+        }
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+        reader.releaseLock();
+      }
+    },
+  );
+  it("does not expose or forward transport-specific stealth options", () => {
+    expectTypeOf<Extract<keyof RestInput, "stealth">>().toEqualTypeOf<never>();
+    expectTypeOf<Extract<keyof RestRequestOptions, "stealth">>().toEqualTypeOf<never>();
+
+    const readStealth = vi.fn(() => ({ fingerprint: "chrome" }));
+    const input = {
+      method: "GET" as const,
+      url: "/",
+      get stealth() {
+        return readStealth();
+      },
+    };
+    const prepared = new RestSender().prepare({ protocol: "rest", input }, makeCtx());
+
+    expect(readStealth).not.toHaveBeenCalled();
+    expect(prepared).not.toHaveProperty("stealth");
+  });
+
   it("does not inspect an unbound streaming body's iterator", async () => {
     const sender = new RestSender();
     const ctx = makeCtx();
@@ -43,7 +169,9 @@ describe("review regressions", () => {
       start(controller) {
         source = controller;
       },
-      cancel,
+      cancel(reason) {
+        cancel(reason);
+      },
     });
     const prepared = sender.prepare(
       {
@@ -157,36 +285,6 @@ describe("review regressions", () => {
     },
   );
 
-  it("destroys a Node stream and rejects a pending read on external abort", async () => {
-    const source = new Readable({ read() {} });
-    const external = new AbortController();
-    const sender = new RestSender();
-    const ctx = makeCtx();
-    const prepared = sender.prepare(
-      {
-        protocol: "rest",
-        input: {
-          method: "GET",
-          url: "/",
-          stream: true,
-          timeout: 10000,
-          signal: external.signal,
-        },
-      },
-      ctx,
-    );
-    const raw = await sender.send(
-      prepared,
-      { execute: async () => ({ status: 200, headers: {}, body: source }) },
-      ctx,
-    );
-    const iterator = (raw.body as AsyncIterable<unknown>)[Symbol.asyncIterator]();
-    const failure = new Error("stop stream");
-    const pending = expect(iterator.next()).rejects.toBe(failure);
-    external.abort(failure);
-    await pending;
-    expect(source.destroyed).toBe(true);
-  });
   it("encodes JSON and text without a global Buffer", () => {
     vi.stubGlobal("Buffer", undefined);
     try {
@@ -271,7 +369,9 @@ describe("review regressions", () => {
         start(controller) {
           source = controller;
         },
-        cancel,
+        cancel(reason) {
+          cancel(reason);
+        },
       });
       const prepared = sender.prepare(
         {
@@ -360,7 +460,9 @@ describe("review regressions", () => {
       pull(controller) {
         controller.enqueue(produced++);
       },
-      cancel,
+      cancel(reason) {
+        cancel(reason);
+      },
     });
     const prepared = sender.prepare(
       {
@@ -397,7 +499,15 @@ describe("review regressions", () => {
     const remove = vi.spyOn(external.signal, "removeEventListener");
     const cancel = vi.fn();
     const pull = vi.fn();
-    const body = new ReadableStream({ pull, cancel }, { highWaterMark: 0 });
+    const body = new ReadableStream(
+      {
+        pull,
+        cancel(reason) {
+          cancel(reason);
+        },
+      },
+      { highWaterMark: 0 },
+    );
     const prepared = sender.prepare(
       {
         protocol: "rest",

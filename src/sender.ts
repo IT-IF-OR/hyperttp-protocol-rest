@@ -18,10 +18,6 @@ const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 const REQUEST_CLEANUPS = new WeakMap<TransportRequest, () => void>();
 
-type RestTransportRequest = TransportRequest & {
-  stealth?: boolean;
-};
-
 type RestTransportResponse = TransportResponse & {
   [STREAM_HINT]?: boolean;
 };
@@ -464,10 +460,9 @@ export class RestSender implements HyperSender<
         signal,
         protocol: this.protocol,
         stream: input.stream,
-        stealth: input.stealth,
         followRedirects: input.followRedirects,
         maxRedirects: input.maxRedirects,
-      } as RestTransportRequest;
+      } as TransportRequest;
 
       if (cleanupSignal) REQUEST_CLEANUPS.set(prepared, cleanupSignal);
       return prepared;
@@ -480,14 +475,16 @@ export class RestSender implements HyperSender<
   /**
    * @ru Выполняет запрос и при необходимости собирает тело ответа в байты.
    * В stream-режиме привязка отмены и таймаута живёт до завершения или отмены потока.
+   * Повторная обёртка не создаётся при совпадающем bodySignal, если REST не владеет очисткой.
    * @en Executes a request and collects response bytes when needed.
    * In streaming mode, cancellation and timeout bindings live until the stream ends or is cancelled.
+   * A matching bodySignal avoids redundant wrapping only when REST owns no cleanup callbacks.
    * @param prepared - The transport request returned by prepare().
    * @param transport - The transport executing the request.
    * @param _ctx - Request context required by the sender contract.
    * @returns The transport response. Uint8Array and primitive bodies pass through unchanged;
    * ArrayBuffer is viewed without copying, while other typed views copy their visible byte range.
-   * Streams without lifecycle bindings retain their original body identity.
+   * Streams without REST-owned lifecycle bindings retain their original body identity.
    * @throws Propagates transport and body collection errors.
    */
   async send(
@@ -495,15 +492,15 @@ export class RestSender implements HyperSender<
     transport: HyperTransport,
     _ctx: RequestContext,
   ): Promise<TransportResponse> {
-    const restRequest = prepared as RestTransportRequest;
     let streaming = false;
 
     try {
       const response = await transport.execute(prepared);
 
-      if (restRequest.stream) {
+      if (prepared.stream) {
         const needsLifecycleBinding =
-          prepared.signal !== undefined || REQUEST_CLEANUPS.has(prepared);
+          REQUEST_CLEANUPS.has(prepared) ||
+          (prepared.signal !== undefined && response.bodySignal !== prepared.signal);
 
         if (!needsLifecycleBinding) {
           streaming = true;

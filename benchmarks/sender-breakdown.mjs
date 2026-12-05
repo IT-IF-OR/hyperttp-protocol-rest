@@ -37,6 +37,87 @@ const streamTransport = {
       }),
     }),
 };
+const chunkCount = 32;
+const chunkedTransport = {
+  execute() {
+    let remaining = chunkCount;
+    return Promise.resolve({
+      ...response,
+      body: new ReadableStream({
+        pull(controller) {
+          controller.enqueue(bytes);
+          if (--remaining === 0) controller.close();
+        },
+      }),
+    });
+  },
+};
+/**
+ * @ru Создаёт одинаковые отменяемые источники для сравнения с REST-обёрткой и без неё.
+ * @en Creates equivalent cancellable sources for comparison with and without REST wrapping.
+ * @param {number} count - Number of chunks emitted before completion.
+ * @param {boolean} declareBinding - Whether to expose the bodySignal guarantee, without changing source behavior.
+ * @returns A synthetic transport that releases its abort listener on completion or cancellation.
+ */
+function signalBoundTransport(count, declareBinding = true) {
+  return {
+    execute(request) {
+      let remaining = count;
+      let onAbort;
+      const cleanup = () => request.signal.removeEventListener("abort", onAbort);
+      const body = new ReadableStream({
+        start(controller) {
+          onAbort = () => {
+            controller.error(request.signal.reason);
+            cleanup();
+          };
+          if (request.signal.aborted) onAbort();
+          else request.signal.addEventListener("abort", onAbort);
+        },
+        pull(controller) {
+          controller.enqueue(bytes);
+          if (--remaining === 0) {
+            cleanup();
+            controller.close();
+          }
+        },
+        cancel: cleanup,
+      });
+      return Promise.resolve({
+        ...response,
+        body,
+        bodySignal: declareBinding ? request.signal : undefined,
+      });
+    },
+  };
+}
+const boundSingleTransport = signalBoundTransport(1);
+const boundChunkedTransport = signalBoundTransport(chunkCount);
+const wrappedSingleTransport = signalBoundTransport(1, false);
+const wrappedChunkedTransport = signalBoundTransport(chunkCount, false);
+/**
+ * @ru Проверяет число и идентичность чанков вне измеряемого участка.
+ * @en Validates chunk count and identity outside measured regions.
+ * @param {() => Promise<{ body: ReadableStream }>} operation - Operation returning a streaming response.
+ * @param {number} expectedChunks - Expected number of chunks.
+ * @returns A promise resolved after validation and reader lock release.
+ */
+async function validateStream(operation, expectedChunks) {
+  const result = await operation();
+  const reader = result.body.getReader();
+  let count = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      assert.equal(value, bytes, "Stream binding must preserve chunk identity");
+      count++;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  assert.equal(count, expectedChunks);
+}
 async function drain(response) {
   const reader = response.body.getReader();
   try {
@@ -63,7 +144,47 @@ const cases = [
     "sender.send / stream + signal + consume",
     async () => drain(await sender.send(signalStreamPrepared, streamTransport, ctx)),
   ],
+  ["transport / 32 chunks + consume", async () => drain(await chunkedTransport.execute())],
+  [
+    "sender.send / 32 chunks + consume",
+    async () => drain(await sender.send(streamPrepared, chunkedTransport, ctx)),
+  ],
+  [
+    "sender.send / 32 chunks + signal + consume",
+    async () => drain(await sender.send(signalStreamPrepared, chunkedTransport, ctx)),
+  ],
+  [
+    "sender.send / wrapped bound 1 chunk + consume",
+    async () => drain(await sender.send(signalStreamPrepared, wrappedSingleTransport, ctx)),
+  ],
+  [
+    "sender.send / wrapped bound 32 chunks + consume",
+    async () => drain(await sender.send(signalStreamPrepared, wrappedChunkedTransport, ctx)),
+  ],
+  [
+    "sender.send / bound 1 chunk + signal + consume",
+    async () => drain(await sender.send(signalStreamPrepared, boundSingleTransport, ctx)),
+  ],
+  [
+    "sender.send / bound 32 chunks + signal + consume",
+    async () => drain(await sender.send(signalStreamPrepared, boundChunkedTransport, ctx)),
+  ],
 ];
+for (const [source, count] of [
+  [boundSingleTransport, 1],
+  [boundChunkedTransport, chunkCount],
+  [wrappedSingleTransport, 1],
+  [wrappedChunkedTransport, chunkCount],
+]) {
+  await validateStream(() => sender.send(signalStreamPrepared, source, ctx), count);
+}
+for (const source of [streamTransport, chunkedTransport]) {
+  const count = source === streamTransport ? 1 : chunkCount;
+  await validateStream(() => source.execute(), count);
+  for (const request of [streamPrepared, signalStreamPrepared]) {
+    await validateStream(() => sender.send(request, source, ctx), count);
+  }
+}
 assert.equal(await sender.send(prepared, transport, ctx), response);
 assert.deepEqual((await sender.send(prepared, arrayTransport, ctx)).body, bytes);
 assert.equal((await sender.send(prepared, stringTransport, ctx)).body, "text");

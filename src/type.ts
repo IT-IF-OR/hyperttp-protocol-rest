@@ -50,8 +50,7 @@ export interface RestInput<TBody = unknown> {
   followRedirects?: boolean;
   /** @ru Максимальное число redirect-ов, если транспорт поддерживает настройку. @en Maximum redirect count when supported by the transport. */
   maxRedirects?: number;
-  /** @ru Опция транспорта для stealth-режима. @en Transport-specific stealth mode. */
-  stealth?: boolean;
+
   /** @ru Сигнал отмены запроса. @en Request cancellation signal. */
   signal?: AbortSignal;
 }
